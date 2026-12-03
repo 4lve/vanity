@@ -1105,6 +1105,13 @@ static __device__ __forceinline__ void load_smem_fe(
 
 #endif
 
+struct ExpWarpState {
+    unsigned long long start_ns;
+    uint64_t sweep_num;
+    uint64_t attempts;
+    uint32_t watchdog;
+};
+
 template<int SIEVE_MODE>
 static __global__ void __launch_bounds__(EXP_THREADS, EXP_MIN_BLOCKS)
 vanity_expanded_search(
@@ -1132,50 +1139,61 @@ vanity_expanded_search(
     __shared__ uint32_t s_c[3][9][EXP_THREADS];
     (void)d_tc;
 #endif
+    __shared__ ExpWarpState s_state[EXP_THREADS / 32];
+
     const int tx = threadIdx.x;
     const int warp_id = tx >> 5;
-    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + tx;
-    uint64_t warp = idx >> 5;
-    int lane = (int)(idx & 31ULL);
-    uint32_t *my_before = d_before + warp * ((size_t)EXP_PAIRS * 9u * 32u);
-    fe9 *my_centre = d_centre + idx * 8u;
+    const int lane = tx & 31;
+    uint32_t *my_before = d_before +
+        (((uint64_t)blockIdx.x * blockDim.x + (uint64_t)tx) >> 5) *
+        ((size_t)EXP_PAIRS * 9u * 32u);
 
-    exp_init_centre(host_seed, idx, my_centre);
+    {
+        uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + (uint64_t)tx;
+        exp_init_centre(host_seed, idx, d_centre + idx * 8u);
+    }
 
-    const uint64_t keys_per_y = d_sieve_hdr.keys_per_y;
-
-    unsigned long long start_ns = exp_wall_ns();
-    uint64_t sweep_num = 0ULL;
-    uint64_t attempts = 0ULL;
-    uint32_t watchdog = 1u;
+    if (lane == 0) {
+        s_state[warp_id].start_ns = exp_wall_ns();
+        s_state[warp_id].sweep_num = 0ULL;
+        s_state[warp_id].attempts = 0ULL;
+        s_state[warp_id].watchdog = 1u;
+    }
+    __syncwarp();
 
     for (;;) {
-        if (--watchdog == 0u) {
-            watchdog = 8u;
-            int stop = 0;
-            if (lane == 0) {
+        int stop = 0;
+        if (lane == 0) {
+            uint32_t wd = s_state[warp_id].watchdog - 1u;
+            if (wd == 0u) {
+                wd = 8u;
                 if (atomicMax(&exp_done, 0) == 1 ||
-                    exp_wall_ns() - start_ns >= max_ns) {
+                    exp_wall_ns() - s_state[warp_id].start_ns >= max_ns) {
                     stop = 1;
                 }
             }
-            if (__shfl_sync(0xffffffffu, stop, 0)) {
-                atomicAdd(&exp_count, attempts);
-                return;
+            s_state[warp_id].watchdog = wd;
+        }
+        if (__shfl_sync(0xffffffffu, stop, 0)) {
+            if (lane == 0) {
+                atomicAdd(&exp_count, s_state[warp_id].attempts * 32ULL);
             }
+            return;
         }
 
         /* Phase-stagger warps on sweep 0 so forward writes and backward reads
            interleave across warps instead of spiking GDDR6X write bandwidth. */
         int n_pairs = EXP_PAIRS;
-        if (sweep_num == 0ULL && EXP_PAIRS >= 16) {
+        if (s_state[warp_id].sweep_num == 0ULL && EXP_PAIRS >= 16) {
+            uint64_t warp = ((uint64_t)blockIdx.x * blockDim.x + (uint64_t)tx) >> 5;
             n_pairs = EXP_PAIRS - (int)((warp & 7ULL) * (EXP_PAIRS / 8));
         }
-        uint64_t sweep_keys = (uint64_t)(2 * n_pairs) * keys_per_y;
 
         /* Compute rr1 = (cx * cyinv)^2 for the forward pass. */
         fe9 rr1;
         {
+            uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + (uint64_t)tx;
+            fe9 *my_centre = d_centre + idx * 8u;
             fe9 cx = my_centre[0];
             fe9 cyinv = my_centre[3];
             fe9 r1;
@@ -1195,19 +1213,23 @@ vanity_expanded_search(
         }
 
         /* Advance centre + single batch invert; stash constants in smem. */
-        my_centre[7] = prod;
-        exp_step_and_invert(my_centre, d_stride, &my_centre[7]);
+        fe9 inv;
+        {
+            uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + (uint64_t)tx;
+            fe9 *my_centre = d_centre + idx * 8u;
+            my_centre[7] = prod;
+            exp_step_and_invert(my_centre, d_stride, &my_centre[7]);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        store_tc_A(s_A, s_tmp, 0, warp_id, tx, lane, my_centre[4]);
-        store_tc_A(s_A, s_tmp, 1, warp_id, tx, lane, my_centre[5]);
-        store_tc_A(s_A, s_tmp, 2, warp_id, tx, lane, my_centre[6]);
+            store_tc_A(s_A, s_tmp, 0, warp_id, tx, lane, my_centre[4]);
+            store_tc_A(s_A, s_tmp, 1, warp_id, tx, lane, my_centre[5]);
+            store_tc_A(s_A, s_tmp, 2, warp_id, tx, lane, my_centre[6]);
 #else
-        (void)warp_id;
-        store_smem_fe(s_c, 0, tx, my_centre[4]);
-        store_smem_fe(s_c, 1, tx, my_centre[5]);
-        store_smem_fe(s_c, 2, tx, my_centre[6]);
+            store_smem_fe(s_c, 0, tx, my_centre[4]);
+            store_smem_fe(s_c, 1, tx, my_centre[5]);
+            store_smem_fe(s_c, 2, tx, my_centre[6]);
 #endif
-        fe9 inv = my_centre[7];
+            inv = my_centre[7];
+        }
 
         /* Backward pass: peel 1/D_i, compute y(C +- i*B), sieve & verify. */
         bool found_hit = false;
@@ -1287,16 +1309,23 @@ vanity_expanded_search(
             }
         }
 
+        uint64_t sweep_keys = (uint64_t)(2 * n_pairs) * d_sieve_hdr.keys_per_y;
         if (__builtin_expect(__any_sync(0xffffffffu, found_hit), 0)) {
             if (found_hit) {
-                exp_record_match(out, host_seed, idx, sweep_num, found_offset);
+                uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + (uint64_t)tx;
+                exp_record_match(out, host_seed, idx, s_state[warp_id].sweep_num, found_offset);
             }
-            atomicAdd(&exp_count, attempts + sweep_keys);
+            if (lane == 0) {
+                atomicAdd(&exp_count, (s_state[warp_id].attempts + sweep_keys) * 32ULL);
+            }
             return;
         }
 
-        sweep_num++;
-        attempts += sweep_keys;
+        if (lane == 0) {
+            s_state[warp_id].sweep_num += 1ULL;
+            s_state[warp_id].attempts += sweep_keys;
+        }
+        __syncwarp();
     }
 }
 
