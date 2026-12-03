@@ -1,3 +1,4 @@
+mod expanded;
 mod fast;
 
 #[cfg(all(feature = "metal", not(target_os = "macos")))]
@@ -8,9 +9,7 @@ mod metal_kat;
 
 use clap::Parser;
 use ed25519_dalek::SigningKey;
-use num_bigint::BigUint;
 use num_format::{Locale, ToFormattedString};
-use num_traits::{One, ToPrimitive, Zero};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use sha2::{Digest, Sha256};
 use solana_pubkey::Pubkey;
@@ -28,12 +27,12 @@ use {
         system_instruction, system_program, sysvar,
         transaction::Transaction,
     },
-    std::path::PathBuf,
 };
 
 use std::{
     array, fs,
     io::Write,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{
         atomic::{
@@ -49,8 +48,18 @@ use std::{
 pub enum Command {
     Grind(GrindArgs),
     GrindKeypair(GrindKeypairArgs),
+    /// Grind an ed25519 key by walking the curve: far faster than
+    /// grind-keypair on a CPU, but the result is an expanded secret key
+    /// (scalar + nonce prefix) with no seed behind it
+    GrindExpanded(GrindExpandedArgs),
     GrindDoppler(DopplerArgs),
     Verify(VerifyArgs),
+    /// Sign a message with a key from grind-expanded
+    Sign(SignArgs),
+    /// Check an ed25519 signature the way Solana does (strict)
+    VerifySig(VerifySigArgs),
+    /// Compare seed grinding with the curve walk on one thread
+    Bench(BenchArgs),
     #[cfg(feature = "deploy")]
     Deploy(DeployArgs),
 }
@@ -65,6 +74,14 @@ pub enum Command {
 ///   `--pattern Harmonic...`    prefix only
 ///   `--pattern ...pump`        suffix only
 ///   `--pattern Harmonic`       prefix only (the `...` may be omitted)
+///
+/// In `grind-expanded`, character classes & repeats are also supported:
+///   `#` = digit `[1-9]`        `@` = letter `[A-Za-z]` (non-digit)
+///   `^` = uppercase `[A-Z]`    `_` = lowercase `[a-z]`
+///   `?` = any Base58 char      `[...]` / `[^...]` = custom / negated set
+///   `(...)` = group            `{n}` = repeat preceding atom n times
+///   Examples: `#{16}`, `@{44}`, `^{32}`, `_{30}`, `[1-9A-F]{20}`,
+///             `[78]{20}`, `(^_){16}`, `SoL#{10}...`, `...#{12}`
 #[derive(Debug, Parser)]
 pub struct PatternArgs {
     /// Vanity pattern. Repeatable; a hit matches any unfilled kind.
@@ -130,6 +147,72 @@ pub struct GrindKeypairArgs {
     /// for --count. Defaults to --count.
     #[clap(long)]
     pub max_count: Option<u32>,
+}
+
+#[derive(Debug, Parser)]
+pub struct GrindExpandedArgs {
+    #[clap(flatten)]
+    pub spec: PatternArgs,
+
+    /// Number of gpus to use for mining
+    #[clap(long, default_value_t = 1)]
+    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    pub num_gpus: u32,
+
+    /// Number of cpu threads to use for mining
+    #[clap(long, default_value_t = 0)]
+    pub num_cpus: u32,
+
+    /// Stop once every --pattern has this many matches
+    #[clap(long, default_value_t = 1)]
+    pub count: u32,
+
+    /// Keep collecting each --pattern up to this many while waiting
+    /// for --count. Defaults to --count.
+    #[clap(long)]
+    pub max_count: Option<u32>,
+}
+
+#[derive(Debug, Parser)]
+pub struct MessageArgs {
+    /// The message, as UTF-8 text
+    #[clap(long, conflicts_with = "message_file")]
+    pub message: Option<String>,
+
+    /// File holding the message bytes
+    #[clap(long, required_unless_present = "message")]
+    pub message_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Parser)]
+pub struct SignArgs {
+    /// Key file written by grind-expanded
+    #[clap(long)]
+    pub key: PathBuf,
+
+    #[clap(flatten)]
+    pub message: MessageArgs,
+}
+
+#[derive(Debug, Parser)]
+pub struct VerifySigArgs {
+    /// The signer's address
+    #[clap(long, value_parser = parse_pubkey)]
+    pub pubkey: Pubkey,
+
+    /// The signature, base58
+    #[clap(long)]
+    pub signature: String,
+
+    #[clap(flatten)]
+    pub message: MessageArgs,
+}
+
+#[derive(Debug, Parser)]
+pub struct BenchArgs {
+    /// Seconds to spend on each measurement
+    #[clap(long, default_value_t = 3.0)]
+    pub seconds: f64,
 }
 
 #[derive(Debug, Parser)]
@@ -310,76 +393,13 @@ fn targets_header(count: u32, max_count: u32) -> String {
 
 // ─── bs58 probability (from cavemanloverboy/bs58p) ──────────────────────────
 
+#[cfg(test)]
 const BS58_ALPHABET: &str =
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-fn bs58_pure_prefix_suffix_prob(
-    prefix: &str,
-    suffix: &str,
-    n_bytes: usize,
-) -> f64 {
-    if prefix.is_empty() && suffix.is_empty() {
-        return 1.0;
-    }
-    let b58 = BigUint::from(58u32);
-    let prefix_len = prefix.len();
-    let suffix_len = suffix.len();
-
-    let mut p_val = BigUint::zero();
-    for (i, c) in prefix.chars().enumerate() {
-        let idx = BS58_ALPHABET.find(c).unwrap();
-        p_val +=
-            BigUint::from(idx) * b58.pow((prefix_len - 1 - i) as u32);
-    }
-    let mut s_val = BigUint::zero();
-    for (i, c) in suffix.chars().enumerate() {
-        let idx = BS58_ALPHABET.find(c).unwrap();
-        s_val +=
-            BigUint::from(idx) * b58.pow((suffix_len - 1 - i) as u32);
-    }
-
-    let m_big = BigUint::one() << (8 * n_bytes);
-    let ln2 = std::f64::consts::LN_2;
-    let ln58 = 58f64.ln();
-    let bits = (8 * n_bytes) as f64;
-    let l_max = (bits * ln2 / ln58).ceil() as usize;
-
-    let mut total = BigUint::zero();
-    let modulus = b58.pow(suffix_len as u32);
-    let start_l =
-        std::cmp::max(std::cmp::max(prefix_len, suffix_len), 1);
-
-    for l in start_l..=l_max {
-        let pow_lk = b58.pow((l - prefix_len) as u32);
-        let low1 = &p_val * &pow_lk;
-        let low2 = b58.pow((l - 1) as u32);
-        let low_pref = if low1 > low2 { low1 } else { low2 };
-
-        let high1 = (&p_val + BigUint::one()) * &pow_lk;
-        let high2 = b58.pow(l as u32);
-        let mut high_pref = if high1 < high2 { high1 } else { high2 };
-        if high_pref > m_big {
-            high_pref = m_big.clone();
-        }
-        if high_pref <= low_pref {
-            continue;
-        }
-        let r0 = &low_pref % &modulus;
-        let delta = (&s_val + &modulus - &r0) % &modulus;
-        let first = &low_pref + delta;
-        if first >= high_pref {
-            continue;
-        }
-        let cnt = BigUint::one()
-            + (&high_pref - BigUint::one() - &first) / &modulus;
-        total += cnt;
-    }
-
-    total.to_f64().unwrap() / m_big.to_f64().unwrap()
-}
-
 /// How many distinct base58 alphabet symbols match `pattern_c` under the same
 /// rules as `bs58_ci_matches` (uppercase `L` in the pattern is literal only).
+#[cfg(test)]
 fn bs58_ci_position_factor(pattern_c: char) -> f64 {
     if !pattern_c.is_ascii_alphabetic() {
         return 1.0;
@@ -397,38 +417,13 @@ fn bs58_ci_position_factor(pattern_c: char) -> f64 {
     f64::from(count.max(1) as u32)
 }
 
+#[cfg(test)]
 fn bs58_ci_factor(prefix: &str, suffix: &str) -> f64 {
     prefix
         .chars()
         .chain(suffix.chars())
         .map(bs58_ci_position_factor)
         .product()
-}
-
-fn bs58_probability(
-    prefix: &str,
-    suffix: &str,
-    case_insensitive: bool,
-) -> f64 {
-    let zeros = prefix
-        .chars()
-        .take_while(|&c| c == '1')
-        .count();
-    let pre_nz = &prefix[zeros..];
-    let p_zero = if pre_nz.is_empty() {
-        (1.0_f64 / 256.0).powi(zeros as i32)
-    } else {
-        (1.0_f64 / 256.0).powi(zeros as i32) * (255.0 / 256.0)
-    };
-    let rem = 32_usize.saturating_sub(zeros);
-    let pure = bs58_pure_prefix_suffix_prob(pre_nz, suffix, rem);
-    let prob = p_zero * pure;
-
-    if case_insensitive {
-        prob * bs58_ci_factor(prefix, suffix)
-    } else {
-        prob
-    }
 }
 
 // ─── --pattern ──────────────────────────────────────────────────────────────
@@ -476,11 +471,18 @@ impl VanitySpec {
                 .patterns
                 .iter()
                 .map(|p| {
-                    let probability = bs58_probability(
+                    let p_masks = fast::parse_pattern_masks(
                         &p.prefix,
+                        self.case_insensitive,
+                    )
+                    .unwrap_or_else(|e| fail(e));
+                    let s_masks = fast::parse_pattern_masks(
                         &p.suffix,
                         self.case_insensitive,
-                    );
+                    )
+                    .unwrap_or_else(|e| fail(e));
+                    let probability =
+                        fast::bs58_masks_probability(&p_masks, &s_masks);
                     let expected = if probability <= 0.0 {
                         f64::INFINITY
                     } else {
@@ -515,16 +517,10 @@ fn parse_pattern(raw: &str) -> VanityPattern {
         !prefix.is_empty() || !suffix.is_empty(),
         "--pattern must include a prefix and/or suffix (e.g. Harmonic... or ...CooL or Cavey...CooL)"
     );
-    assert!(
-        prefix.len() <= fast::MAX_PATTERN_LEN
-            && suffix.len() <= fast::MAX_PATTERN_LEN,
-        "--pattern prefix/suffix each at most {} characters",
-        fast::MAX_PATTERN_LEN
-    );
     VanityPattern { prefix, suffix }
 }
 
-fn resolve_spec(args: &PatternArgs) -> VanitySpec {
+fn resolve_spec(args: &PatternArgs, allow_classes: bool) -> VanitySpec {
     let raw = &args.pattern;
     assert!(!raw.is_empty(), "supply at least one --pattern");
     assert!(
@@ -536,18 +532,52 @@ fn resolve_spec(args: &PatternArgs) -> VanitySpec {
     let mut patterns = Vec::with_capacity(raw.len());
     for r in raw {
         let pat = parse_pattern(r);
-        validate_bs58("pattern prefix", &pat.prefix);
-        validate_bs58("pattern suffix", &pat.suffix);
-        patterns.push(VanityPattern {
-            prefix: maybe_bs58_aware_lowercase(
-                &pat.prefix,
-                args.case_insensitive,
-            ),
-            suffix: maybe_bs58_aware_lowercase(
-                &pat.suffix,
-                args.case_insensitive,
-            ),
-        });
+        if allow_classes {
+            if let Err(e) =
+                fast::parse_pattern_masks(&pat.prefix, args.case_insensitive)
+            {
+                fail(format!("invalid pattern prefix '{}': {e}", pat.prefix));
+            }
+            if let Err(e) =
+                fast::parse_pattern_masks(&pat.suffix, args.case_insensitive)
+            {
+                fail(format!("invalid pattern suffix '{}': {e}", pat.suffix));
+            }
+            patterns.push(pat);
+        } else {
+            let p_lit = match fast::expand_literal_pattern(&pat.prefix) {
+                Ok(Some(s)) => s,
+                Ok(None) => fail(format!(
+                    "pattern '{}' uses character classes/wildcards, which are currently supported in 'grind-expanded' only",
+                    r
+                )),
+                Err(e) => {
+                    fail(format!("invalid pattern prefix '{}': {e}", pat.prefix))
+                }
+            };
+            let s_lit = match fast::expand_literal_pattern(&pat.suffix) {
+                Ok(Some(s)) => s,
+                Ok(None) => fail(format!(
+                    "pattern '{}' uses character classes/wildcards, which are currently supported in 'grind-expanded' only",
+                    r
+                )),
+                Err(e) => {
+                    fail(format!("invalid pattern suffix '{}': {e}", pat.suffix))
+                }
+            };
+            validate_bs58("pattern prefix", &p_lit);
+            validate_bs58("pattern suffix", &s_lit);
+            patterns.push(VanityPattern {
+                prefix: maybe_bs58_aware_lowercase(
+                    &p_lit,
+                    args.case_insensitive,
+                ),
+                suffix: maybe_bs58_aware_lowercase(
+                    &s_lit,
+                    args.case_insensitive,
+                ),
+            });
+        }
     }
     VanitySpec {
         patterns,
@@ -954,8 +984,12 @@ fn main() {
     match command {
         Command::Grind(args) => grind(args),
         Command::GrindKeypair(args) => grind_keypair(args),
+        Command::GrindExpanded(args) => grind_expanded(args),
         Command::GrindDoppler(args) => grind_doppler(args),
         Command::Verify(args) => verify(args),
+        Command::Sign(args) => sign(args),
+        Command::VerifySig(args) => verify_sig(args),
+        Command::Bench(args) => fast::bench(args.seconds),
         #[cfg(feature = "deploy")]
         Command::Deploy(args) => deploy(args),
     }
@@ -1084,7 +1118,7 @@ pub fn deploy_with_max_program_len_with_seed(
 
 fn grind(mut args: GrindArgs) {
     maybe_update_num_cpus(&mut args.num_cpus);
-    let spec = resolve_spec(&args.spec);
+    let spec = resolve_spec(&args.spec, false);
     let (target_count, max_count) =
         resolve_counts(args.count, args.max_count);
     start_grind(spec.patterns.len());
@@ -1239,18 +1273,7 @@ fn grind(mut args: GrindArgs) {
     reporter.join().unwrap();
     ui_stop();
 
-    let total = TOTAL_ATTEMPTS.load(Ordering::Relaxed);
-    let elapsed = grind_start
-        .elapsed()
-        .as_secs_f64()
-        .max(1e-9);
-    let rate = total as f64 / elapsed;
-    eprintln!(
-        "done: {} attempts in {} at {} attempts/sec",
-        total.to_formatted_string(&Locale::en),
-        format_duration(elapsed),
-        (rate as u64).to_formatted_string(&Locale::en)
-    );
+    print_done(grind_start);
 }
 
 // ─── grind-keypair ──────────────────────────────────────────────────────────
@@ -1258,7 +1281,7 @@ fn grind(mut args: GrindArgs) {
 fn grind_keypair(mut args: GrindKeypairArgs) {
     check_write_permissions();
     maybe_update_num_cpus(&mut args.num_cpus);
-    let spec = resolve_spec(&args.spec);
+    let spec = resolve_spec(&args.spec, false);
     let (target_count, max_count) =
         resolve_counts(args.count, args.max_count);
     fast::reset_grind(spec.patterns.len());
@@ -1378,18 +1401,268 @@ fn grind_keypair(mut args: GrindKeypairArgs) {
     reporter.join().unwrap();
     ui_stop();
 
-    let total = fast::total_attempts();
-    let elapsed = grind_start
-        .elapsed()
-        .as_secs_f64()
-        .max(1e-9);
-    let rate = total as f64 / elapsed;
+    print_done(grind_start);
+}
+
+// ─── grind-expanded ─────────────────────────────────────────────────────────
+
+fn save_expanded_found(found: &fast::walk::Found, source: &str) {
+    let key = expanded::ExpandedKey::new(found.scalar);
+    assert_eq!(key.pubkey, found.pubkey, "scalar·B != pubkey");
+    ui_with_match(|| {
+        let address = key.address();
+        eprintln!("{source}match: {address}");
+        let path = format!("{address}.expanded.json");
+        match write_secret_file(&path, &key.to_json()) {
+            Ok(()) => eprintln!(
+                "expanded key (no seed, not a keypair.json) written to: ./{path}"
+            ),
+            Err(err) => eprintln!(
+                "failed to write expanded key to {path}: {err}"
+            ),
+        }
+    });
+}
+
+#[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+fn run_gpu_expanded_workers(
+    contexts: Vec<GpuCtx>,
+    targets: &fast::MatchTargets,
+    target_count: u32,
+    max_count: u32,
+) {
+    let mut last_masks = vec![0u64; contexts.len()];
+    let mut launch_times = vec![Instant::now(); contexts.len()];
+    let mut in_flight = vec![false; contexts.len()];
+
+    let push_sieve = |i: usize, ctx: GpuCtx, last_masks: &mut [u64]| {
+        let mask = unfilled_mask(max_count);
+        if mask != last_masks[i] {
+            let sieve_blob = targets.sieve(mask).gpu_blob();
+            unsafe {
+                gpu_expanded_set_sieve(
+                    ctx.0,
+                    sieve_blob.as_ptr(),
+                    sieve_blob.len() as u64,
+                    mask,
+                );
+            }
+            last_masks[i] = mask;
+        }
+    };
+
+    let read = |ctx: GpuCtx| -> ([u8; 48], u64) {
+        let mut out = [0u8; 48];
+        unsafe { gpu_expanded_read(ctx.0, out.as_mut_ptr()) };
+        let count = u64::from_le_bytes(array::from_fn(|j| out[40 + j]));
+        (out, count)
+    };
+
+    for (i, &ctx) in contexts.iter().enumerate() {
+        push_sieve(i, ctx, &mut last_masks);
+        let seed = new_gpu_seed(i as u32);
+        launch_times[i] = Instant::now();
+        unsafe { gpu_expanded_launch(ctx.0, seed.as_ptr()) };
+        in_flight[i] = true;
+    }
+
+    loop {
+        if done(target_count) {
+            break;
+        }
+        let mut any_ready = false;
+
+        for (i, &ctx) in contexts.iter().enumerate() {
+            if !in_flight[i] || unsafe { gpu_expanded_query(ctx.0) } == 0
+            {
+                continue;
+            }
+            any_ready = true;
+
+            let secs = launch_times[i].elapsed().as_secs_f64();
+            let (out, count) = read(ctx);
+            TOTAL_ATTEMPTS.fetch_add(count, Ordering::Relaxed);
+
+            let offset =
+                i64::from_le_bytes(array::from_fn(|j| out[32 + j]));
+            if offset != 0 {
+                let centre_bytes: [u8; 32] =
+                    array::from_fn(|j| out[j]);
+                let centre =
+                    curve25519_dalek::Scalar::from_bytes_mod_order(
+                        centre_bytes,
+                    );
+                let active = unfilled_mask(max_count);
+                for found in fast::walk::resolve_offset(
+                    &centre, offset, targets, active,
+                ) {
+                    if credit_kinds(found.mask, max_count) {
+                        save_expanded_found(
+                            &found,
+                            &format!("gpu {i} ({secs:.3}s) "),
+                        );
+                        break;
+                    }
+                }
+            }
+
+            in_flight[i] = false;
+            if !done(target_count) {
+                push_sieve(i, ctx, &mut last_masks);
+                let seed = new_gpu_seed(i as u32);
+                launch_times[i] = Instant::now();
+                unsafe { gpu_expanded_launch(ctx.0, seed.as_ptr()) };
+                in_flight[i] = true;
+            }
+        }
+        if !any_ready {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    for (i, &ctx) in contexts.iter().enumerate() {
+        if !in_flight[i] {
+            continue;
+        }
+        while unsafe { gpu_expanded_query(ctx.0) } == 0 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        TOTAL_ATTEMPTS.fetch_add(read(ctx).1, Ordering::Relaxed);
+    }
+    for ctx in contexts {
+        unsafe { gpu_expanded_destroy(ctx.0) };
+    }
+}
+
+fn grind_expanded(mut args: GrindExpandedArgs) {
+    check_write_permissions();
+    maybe_update_num_cpus(&mut args.num_cpus);
+    let spec = resolve_spec(&args.spec, true);
+    let (target_count, max_count) =
+        resolve_counts(args.count, args.max_count);
+    start_grind(spec.patterns.len());
+    let live = spec.live_targets(target_count, max_count);
+    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
     eprintln!(
-        "done: {} attempts in {} at {} attempts/sec",
-        total.to_formatted_string(&Locale::en),
-        format_duration(elapsed),
-        (rate as u64).to_formatted_string(&Locale::en)
+        "using {} cpus, {} gpus (walk backend: {})",
+        args.num_cpus,
+        args.num_gpus,
+        fast::walk::backend_name()
     );
+    #[cfg(not(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal"))))]
+    eprintln!(
+        "using {} cpus (walk backend: {})",
+        args.num_cpus,
+        fast::walk::backend_name()
+    );
+    eprintln!("{}", targets_header(target_count, max_count));
+    let targets = Arc::new(fast::MatchTargets::new(
+        &spec.pairs(),
+        spec.case_insensitive,
+    ));
+
+    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    let gpu_thread = if args.num_gpus > 0 {
+        let blob = targets.gpu_expanded_blob();
+        eprint!("initializing gpu walk table…");
+        let _ = std::io::stderr().flush();
+        let t0 = Instant::now();
+        let contexts: Vec<GpuCtx> = (0..args.num_gpus)
+            .map(|id| {
+                GpuCtx(unsafe {
+                    gpu_expanded_init(
+                        id as i32,
+                        blob.as_ptr(),
+                        blob.len() as u64,
+                        spec.case_insensitive,
+                    )
+                })
+            })
+            .collect();
+        eprintln!(
+            " ready ({})",
+            format_duration(t0.elapsed().as_secs_f64())
+        );
+        let targets_gpu = Arc::clone(&targets);
+        Some(
+            thread::Builder::new()
+                .name("gpu_exp_mgr".into())
+                .spawn(move || {
+                    run_gpu_expanded_workers(
+                        contexts,
+                        &targets_gpu,
+                        target_count,
+                        max_count,
+                    )
+                })
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let grind_start = Instant::now();
+    ui_start(live, grind_start);
+    let reporter = spawn_ui_reporter(Arc::clone(&shutdown));
+
+    fast::walk::run_cpu_workers(
+        &targets,
+        args.num_cpus,
+        target_count,
+        max_count,
+        &|found| save_expanded_found(found, ""),
+    );
+
+    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    if let Some(t) = gpu_thread {
+        t.join().unwrap();
+    }
+
+    shutdown.store(true, Ordering::SeqCst);
+    reporter.join().unwrap();
+    ui_stop();
+    print_done(grind_start);
+}
+
+fn read_message(args: &MessageArgs) -> Vec<u8> {
+    match (&args.message, &args.message_file) {
+        (Some(text), _) => text.clone().into_bytes(),
+        (None, Some(path)) => fs::read(path).unwrap_or_else(|err| {
+            fail(format!("cannot read {}: {err}", path.display()))
+        }),
+        (None, None) => unreachable!("clap requires one of them"),
+    }
+}
+
+fn fail(message: String) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(1);
+}
+
+fn sign(args: SignArgs) {
+    let key = fs::read_to_string(&args.key)
+        .map_err(|err| err.to_string())
+        .and_then(|text| expanded::ExpandedKey::from_json(&text))
+        .unwrap_or_else(|err| {
+            fail(format!("{}: {err}", args.key.display()))
+        });
+    let signature = key.sign(&read_message(&args.message));
+    eprintln!("signer: {}", key.address());
+    println!("{}", fd_bs58::encode_64(signature));
+}
+
+fn verify_sig(args: VerifySigArgs) {
+    let signature =
+        fd_bs58::decode_64(&args.signature).unwrap_or_else(|_| {
+            fail("--signature is not 64 bytes of base58".into())
+        });
+    let message = read_message(&args.message);
+    if expanded::verify(&args.pubkey.to_bytes(), &message, &signature) {
+        println!("valid signature by {}", args.pubkey);
+    } else {
+        fail(format!("NOT a valid signature by {}", args.pubkey));
+    }
 }
 
 // ─── doppler ──────────────────────────────────────────────────────────────
@@ -1562,6 +1835,21 @@ fn grind_doppler(mut args: DopplerArgs) {
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
+fn print_done(grind_start: Instant) {
+    let total = TOTAL_ATTEMPTS.load(Ordering::Relaxed);
+    let elapsed = grind_start
+        .elapsed()
+        .as_secs_f64()
+        .max(1e-9);
+    let rate = total as f64 / elapsed;
+    eprintln!(
+        "done: {} attempts in {} at {} attempts/sec",
+        total.to_formatted_string(&Locale::en),
+        format_duration(elapsed),
+        (rate as u64).to_formatted_string(&Locale::en)
+    );
+}
+
 /// Count how many of the four 8-byte pubkey segments are sign-extendable
 /// 32-bit values: low 4 bytes are an i32, high 4 bytes are its sign extension.
 fn doppler_count_segments(pubkey: &[u8; 32]) -> u32 {
@@ -1669,10 +1957,20 @@ pub(crate) fn save_keypair(
         .collect();
 
     let path = format!("{pubkey_str}.json");
-    let json = format!("{bytes:?}");
+    match write_secret_file(&path, &format!("{bytes:?}")) {
+        Ok(_) => eprintln!("keypair generated at: ./{}", path),
+        Err(err) => {
+            eprintln!("failed to write keypair to {path}: {err}")
+        }
+    }
+}
 
-    // Create file with mode 0600 so we don't expose the private key
-    // to other users on the box.
+/// Create the file with mode 0600 so we don't expose the private key
+/// to other users on the box.
+fn write_secret_file(
+    path: impl AsRef<Path>,
+    contents: &str,
+) -> std::io::Result<()> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true)
         .create(true)
@@ -1682,16 +1980,8 @@ pub(crate) fn save_keypair(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-
-    match opts
-        .open(&path)
-        .and_then(|mut f| f.write_all(json.as_bytes()))
-    {
-        Ok(_) => eprintln!("keypair generated at: ./{}", path),
-        Err(err) => {
-            eprintln!("failed to write keypair to {path}: {err}")
-        }
-    }
+    opts.open(path)?
+        .write_all(contents.as_bytes())
 }
 
 fn check_write_permissions() {
@@ -1825,6 +2115,29 @@ extern "C" {
     pub fn gpu_doppler_destroy(ctx: *mut std::ffi::c_void);
 }
 
+#[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+extern "C" {
+    pub fn gpu_expanded_init(
+        id: i32,
+        patterns: *const u8,
+        patterns_len: u64,
+        case_insensitive: bool,
+    ) -> *mut std::ffi::c_void;
+    pub fn gpu_expanded_set_sieve(
+        ctx: *mut std::ffi::c_void,
+        sieve_blob: *const u8,
+        sieve_len: u64,
+        active_mask: u64,
+    );
+    pub fn gpu_expanded_launch(
+        ctx: *mut std::ffi::c_void,
+        seed: *const u8,
+    );
+    pub fn gpu_expanded_query(ctx: *mut std::ffi::c_void) -> i32;
+    pub fn gpu_expanded_read(ctx: *mut std::ffi::c_void, out: *mut u8);
+    pub fn gpu_expanded_destroy(ctx: *mut std::ffi::c_void);
+}
+
 #[cfg(feature = "gpu")]
 fn new_gpu_seed(gpu_id: u32) -> [u8; 32] {
     Sha256::new()
@@ -1917,5 +2230,35 @@ mod tests {
         assert_eq!(spec.match_mask(key), 0b01);
         assert_eq!(spec.match_mask("zzzABC"), 0b10);
         assert_eq!(spec.match_mask("nope"), 0);
+    }
+
+    #[test]
+    fn mask_prob_matches_exact_closed_forms() {
+        // 22222222: only 44-char (since 2*58^42 < 2^248), exact count = 58^36.
+        let pm = fast::parse_pattern_masks("22222222", false).unwrap();
+        let p_22222222 = fast::bs58_masks_probability(&pm, &[]);
+        let exact_22222222 = 58.0f64.powi(36) / 2.0f64.powi(256);
+        assert!(
+            ((p_22222222 - exact_22222222) / exact_22222222).abs() < 1e-12
+        );
+
+        // 1111...1111: 4 leading zero bytes + 4 trailing base-58 digits.
+        let pm = fast::parse_pattern_masks("1111", false).unwrap();
+        let sm = fast::parse_pattern_masks("1111", false).unwrap();
+        let p_1111 = fast::bs58_masks_probability(&pm, &sm);
+        let exact_1111 = 1.0 / (256.0f64.powi(4) * 58.0f64.powi(4));
+        assert!(((p_1111 - exact_1111) / exact_1111).abs() < 1e-12);
+
+        // ...pump: exact 1/58^4 (matches old bs58_probability too).
+        let sm = fast::parse_pattern_masks("pump", false).unwrap();
+        let p_pump = fast::bs58_masks_probability(&[], &sm);
+        let exact_pump = 1.0 / 58.0f64.powi(4);
+        assert!(((p_pump - exact_pump) / exact_pump).abs() < 1e-12);
+
+        // 111...: exact 1/256^3.
+        let pm = fast::parse_pattern_masks("111", false).unwrap();
+        let p_111 = fast::bs58_masks_probability(&pm, &[]);
+        let exact_111 = 1.0 / 256.0f64.powi(3);
+        assert!(((p_111 - exact_111) / exact_111).abs() < 1e-12);
     }
 }

@@ -1,4 +1,7 @@
 /target
 
+# Generated expanded vanity keys (private keys)
+*.expanded.json
+
 # macOS
 .DS_Store

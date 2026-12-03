@@ -13,6 +13,7 @@ fn build_cuda_libs() {
     println!("cargo::rerun-if-changed=kernels/");
     println!("cargo::rerun-if-env-changed=VANITY_CUDA_ARCH");
     println!("cargo::rerun-if-env-changed=VANITY_COMB_WIDTH");
+    println!("cargo::rerun-if-env-changed=VANITY_EXP_PAIRS");
 
     let mut build = cc::Build::new();
     build
@@ -22,9 +23,21 @@ fn build_cuda_libs() {
         .file("kernels/utils.cu")
         .file("kernels/vanity.cu")
         .file("kernels/vanity_keypair.cu")
+        .file("kernels/vanity_expanded.cu")
         .file("kernels/base58.cu")
         .file("kernels/sha256.cu")
         .flag("-cudart=static");
+
+    if let Ok(pairs) = std::env::var("VANITY_EXP_PAIRS") {
+        let pairs = pairs.trim();
+        if !pairs.is_empty() {
+            let n: u32 = pairs
+                .parse()
+                .expect("VANITY_EXP_PAIRS must be a positive integer");
+            assert!(n > 0, "VANITY_EXP_PAIRS must be > 0");
+            build.flag(format!("-DEXP_PAIRS={n}"));
+        }
+    }
 
     // Wider tables save curve additions but use more memory. Default 8
     // (~240M keypairs/s on a 4090); override with VANITY_COMB_WIDTH=5..12.

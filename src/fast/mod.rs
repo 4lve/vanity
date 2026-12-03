@@ -1,3 +1,4 @@
+mod bench;
 mod check_match;
 mod field;
 mod group;
@@ -5,11 +6,16 @@ mod group;
 mod neon;
 pub mod sha512_simd;
 pub mod simd;
+pub mod walk;
 
-pub use check_match::{MatchTargets, MAX_PATTERNS, MAX_PATTERN_LEN};
+pub use bench::bench;
+pub use check_match::{
+    bs58_masks_probability, expand_literal_pattern, parse_pattern_masks,
+    MatchTargets, MAX_PATTERNS,
+};
 #[cfg(any(test, not(target_arch = "aarch64")))]
-use field::{batch_invert, Fe};
-#[cfg(any(test, not(target_arch = "aarch64")))]
+use field::batch_invert;
+use field::Fe;
 use group::{edwards_d2, Niels, Point};
 
 use crate::{
@@ -19,17 +25,16 @@ use crate::{
 #[cfg(any(test, not(target_arch = "aarch64")))]
 use sha2::{Digest, Sha512};
 use std::sync::atomic::Ordering;
-#[cfg(any(test, not(target_arch = "aarch64")))]
 use std::sync::OnceLock;
 
 pub const BATCH: usize = 512;
 
 // ─── scalar ed25519 keygen ───────────────────────────────────────────────────
 //
-// Apple Silicon grinds with the NEON batch path. This reference
-// implementation stays for every other target, and for tests.
+// Apple Silicon grinds seeds with the NEON batch path. This reference
+// implementation stays for every other target, for tests, and for the
+// fixed-base multiplication that places a `walk` on the curve.
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
 const BASE: Point = Point {
     x: Fe([
         1738742601995546,
@@ -57,10 +62,8 @@ const BASE: Point = Point {
 
 // ─── fixed-base comb table ───────────────────────────────────────────────────
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
 struct CombTable(Vec<[Niels; 8]>);
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
 fn comb_table() -> &'static CombTable {
     static TABLE: OnceLock<CombTable> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -83,7 +86,6 @@ fn comb_table() -> &'static CombTable {
     })
 }
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
 #[inline]
 fn to_radix16(bytes: &[u8; 32]) -> [i8; 64] {
     let mut d = [0i8; 64];
@@ -101,7 +103,6 @@ fn to_radix16(bytes: &[u8; 32]) -> [i8; 64] {
     d
 }
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
 #[inline]
 fn scalarmult_base(scalar: &[u8; 32], table: &CombTable) -> Point {
     let digits = to_radix16(scalar);
@@ -215,105 +216,41 @@ fn reseed_lane(seed: &mut [u8; 32]) {
     *seed = rand::random();
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512ifma,avx512dq")]
-unsafe fn grind_thread_simd(
-    target: &MatchTargets,
-    min_count: u32,
-    max_count: u32,
-) {
-    check_write_permissions();
-    let mut seeds: [[u8; 32]; BATCH] = [[0u8; 32]; BATCH];
-    for s in seeds.iter_mut() {
-        *s = rand::random();
-    }
-    let mut used = [[0u8; 32]; BATCH];
-    let mut pubkeys = [[0u8; 32]; BATCH];
-    let mut local: u64 = 0;
+type Batch = [[u8; 32]; BATCH];
 
-    loop {
-        if grind_done(min_count) {
-            break;
-        }
-        keygen_batch_simd(&mut seeds, &mut used, &mut pubkeys);
-        local += BATCH as u64;
-        if local >= 4096 {
-            TOTAL_ATTEMPTS.fetch_add(local, Ordering::Relaxed);
-            local = 0;
-        }
-        for j in 0..BATCH {
-            let mask = target.match_mask_active(
-                &pubkeys[j],
-                crate::unfilled_mask(max_count),
-            );
-            if mask != 0 && credit_kinds(mask, max_count) {
-                let s = fd_bs58::encode_32(pubkeys[j]);
-                crate::ui_with_match(|| {
-                    eprintln!("match: {s}");
-                    eprintln!("pubkey: {s}");
-                    save_keypair(&used[j], &pubkeys[j], &s);
-                });
-                reseed_lane(&mut seeds[j]);
-            }
-        }
-    }
-    TOTAL_ATTEMPTS.fetch_add(local, Ordering::Relaxed);
-}
+/// `(seeds, used, pubkeys)`: derive one pubkey per seed, copy each seed
+/// to `used`, and replace it with the next seed of its SHA-512 chain.
+type Keygen = unsafe fn(&mut Batch, &mut Batch, &mut Batch);
 
 #[cfg(target_arch = "aarch64")]
-fn grind_thread_neon(
-    target: &MatchTargets,
-    min_count: u32,
-    max_count: u32,
+unsafe fn keygen_batch_neon(
+    seeds: &mut Batch,
+    used: &mut Batch,
+    pubkeys: &mut Batch,
 ) {
-    check_write_permissions();
-    let mut seeds: [[u8; 32]; BATCH] = [[0u8; 32]; BATCH];
-    for s in seeds.iter_mut() {
-        *s = rand::random();
-    }
-    let mut used = [[0u8; 32]; BATCH];
-    let mut pubkeys = [[0u8; 32]; BATCH];
-    let mut local: u64 = 0;
-
-    loop {
-        if grind_done(min_count) {
-            break;
-        }
-        unsafe {
-            neon::keygen_batch(&mut seeds, &mut used, &mut pubkeys);
-        }
-        local += BATCH as u64;
-        if local >= 4096 {
-            TOTAL_ATTEMPTS.fetch_add(local, Ordering::Relaxed);
-            local = 0;
-        }
-        for j in 0..BATCH {
-            let mask = target.match_mask_active(
-                &pubkeys[j],
-                crate::unfilled_mask(max_count),
-            );
-            if mask != 0 && credit_kinds(mask, max_count) {
-                let s = fd_bs58::encode_32(pubkeys[j]);
-                crate::ui_with_match(|| {
-                    eprintln!("match: {s}");
-                    eprintln!("pubkey: {s}");
-                    save_keypair(&used[j], &pubkeys[j], &s);
-                });
-                reseed_lane(&mut seeds[j]);
-            }
-        }
-    }
-    TOTAL_ATTEMPTS.fetch_add(local, Ordering::Relaxed);
+    neon::keygen_batch(&mut seeds[..], &mut used[..], &mut pubkeys[..]);
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-fn grind_thread_scalar(
-    target: &MatchTargets,
-    min_count: u32,
-    max_count: u32,
-) {
+/// The fastest seed → pubkey kernel this CPU supports.
+fn keygen_backend() -> Keygen {
+    #[cfg(target_arch = "x86_64")]
+    if simd::available() {
+        return keygen_batch_simd;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        keygen_batch_neon
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        keygen_batch
+    }
+}
+
+fn grind_thread(target: &MatchTargets, min_count: u32, max_count: u32) {
     check_write_permissions();
-    let mut seeds: [[u8; 32]; BATCH] = [[0u8; 32]; BATCH];
+    let keygen = keygen_backend();
+    let mut seeds: Batch = [[0u8; 32]; BATCH];
     for s in seeds.iter_mut() {
         *s = rand::random();
     }
@@ -325,7 +262,7 @@ fn grind_thread_scalar(
         if grind_done(min_count) {
             break;
         }
-        keygen_batch(&mut seeds, &mut used, &mut pubkeys);
+        unsafe { keygen(&mut seeds, &mut used, &mut pubkeys) };
         local += BATCH as u64;
         if local >= 4096 {
             TOTAL_ATTEMPTS.fetch_add(local, Ordering::Relaxed);
@@ -382,10 +319,6 @@ pub fn is_done(count: u32) -> bool {
     grind_done(count)
 }
 
-pub fn total_attempts() -> u64 {
-    TOTAL_ATTEMPTS.load(Ordering::Relaxed)
-}
-
 pub fn backend_name() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         "neon (4-lane)"
@@ -408,22 +341,7 @@ pub fn run_cpu_workers(
 ) {
     (0..num_cpus)
         .into_par_iter()
-        .for_each(|_| {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if simd::available() {
-                    unsafe {
-                        grind_thread_simd(target, min_count, max_count)
-                    };
-                } else {
-                    grind_thread_scalar(target, min_count, max_count);
-                }
-            }
-            #[cfg(target_arch = "aarch64")]
-            grind_thread_neon(target, min_count, max_count);
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            grind_thread_scalar(target, min_count, max_count);
-        });
+        .for_each(|_| grind_thread(target, min_count, max_count));
 }
 
 #[cfg(test)]

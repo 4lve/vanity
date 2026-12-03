@@ -31,16 +31,20 @@ pub struct Niels {
     pub t2d: Fe,
 }
 
-pub fn edwards_d2() -> Fe {
+/// The curve constant d = -121665/121666 of -x² + y² = 1 + d·x²·y².
+pub fn edwards_d() -> Fe {
     let a = Fe([121666, 0, 0, 0, 0]).invert();
-    let d = Fe([121665, 0, 0, 0, 0])
+    Fe([121665, 0, 0, 0, 0])
         .negate()
-        .mul(&a); // -121665/121666
+        .mul(&a)
+}
+
+pub fn edwards_d2() -> Fe {
+    let d = edwards_d();
     d.add(&d)
 }
 
 impl Point {
-    #[cfg(any(test, not(target_arch = "aarch64")))]
     pub const IDENTITY: Point = Point {
         x: Fe::ZERO,
         y: Fe::ONE,
@@ -91,7 +95,6 @@ impl Point {
         .as_extended()
     }
 
-    #[cfg(any(test, not(target_arch = "aarch64")))]
     #[inline(always)]
     pub fn sub_niels(&self, n: &Niels) -> Point {
         let y_plus_x = self.y.add(&self.x);
@@ -243,7 +246,10 @@ mod p1p1_spike {
                 &n.y_minus_x,
                 &n.t2d,
             );
-            assert_eq!(muls, 7, "p1p1 chain does not beat the 7-mul affine add");
+            assert_eq!(
+                muls, 7,
+                "p1p1 chain does not beat the 7-mul affine add"
+            );
             acc = acc.add_niels(&n);
             let got = next.as_extended();
             assert_eq!(compress(&got), compress(&acc));

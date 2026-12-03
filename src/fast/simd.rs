@@ -6,13 +6,23 @@ use core::arch::x86_64::*;
 use core::mem::MaybeUninit;
 
 #[cfg(target_arch = "x86_64")]
+use crate::fast::field::Fe;
+
+/// Eight field elements, one per 64-bit lane, in the same radix-2^51
+/// limbs as [`Fe`].
+///
+/// IFMA multiplies the low 52 bits of each lane, so limbs must stay
+/// below 2^52. Every operation here returns limbs below 2^51 + 2^17:
+/// the spare bit is what lets a carry be one parallel pass instead of a
+/// ripple.
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
 pub struct Fe8 {
     pub l: [__m512i; 5],
 }
 
 #[cfg(target_arch = "x86_64")]
-const M52: u64 = (1u64 << 52) - 1;
+const M51: u64 = (1u64 << 51) - 1;
 
 pub fn available() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -20,6 +30,7 @@ pub fn available() -> bool {
         is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512ifma")
             && is_x86_feature_detected!("avx512dq")
+            && is_x86_feature_detected!("avx512bw")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -27,45 +38,27 @@ pub fn available() -> bool {
     }
 }
 
+/// Fully reduced limbs of `fe`.
+#[cfg(target_arch = "x86_64")]
+pub fn limbs51(fe: &Fe) -> [u64; 5] {
+    Fe::from_bytes(&fe.to_bytes()).0
+}
+
 #[cfg(target_arch = "x86_64")]
 impl Fe8 {
-    #[cfg(test)]
     #[target_feature(enable = "avx512f")]
-    pub unsafe fn from_bytes8(inputs: &[[u8; 32]; 8]) -> Fe8 {
-        let mut limbs = [[0u64; 8]; 5];
-        for lane in 0..8 {
-            let b = &inputs[lane];
-            let load8 = |i: usize| -> u64 {
-                u64::from_le_bytes([
-                    b[i],
-                    b[i + 1],
-                    b[i + 2],
-                    b[i + 3],
-                    b[i + 4],
-                    b[i + 5],
-                    b[i + 6],
-                    b[i + 7],
-                ])
-            };
-            limbs[0][lane] = load8(0) & M52;
-            limbs[1][lane] = (load8(6) >> 4) & M52;
-            limbs[2][lane] = load8(13) & M52;
-            limbs[3][lane] = (load8(19) >> 4) & M52;
-            limbs[4][lane] = (load8(24) >> 16) & ((1u64 << 47) - 1);
-        }
+    #[inline]
+    unsafe fn from_limbs(limbs: &[[u64; 8]; 5]) -> Fe8 {
         Fe8 {
-            l: [
-                _mm512_loadu_si512(limbs[0].as_ptr() as *const __m512i),
-                _mm512_loadu_si512(limbs[1].as_ptr() as *const __m512i),
-                _mm512_loadu_si512(limbs[2].as_ptr() as *const __m512i),
-                _mm512_loadu_si512(limbs[3].as_ptr() as *const __m512i),
-                _mm512_loadu_si512(limbs[4].as_ptr() as *const __m512i),
-            ],
+            l: [0, 1, 2, 3, 4].map(|i| {
+                _mm512_loadu_si512(limbs[i].as_ptr() as *const __m512i)
+            }),
         }
     }
 
     #[target_feature(enable = "avx512f")]
-    pub unsafe fn to_bytes8(&self) -> [[u8; 32]; 8] {
+    #[inline]
+    unsafe fn to_limbs(&self) -> [[u64; 8]; 5] {
         let mut limbs = [[0u64; 8]; 5];
         for i in 0..5 {
             _mm512_storeu_si512(
@@ -73,228 +66,307 @@ impl Fe8 {
                 self.l[i],
             );
         }
-        let mut out = [[0u8; 32]; 8];
-        for lane in 0..8 {
-            let l = reduce_lane([
-                limbs[0][lane],
-                limbs[1][lane],
-                limbs[2][lane],
-                limbs[3][lane],
-                limbs[4][lane],
-            ]);
-            out[lane] = serialize_lane(l);
-        }
-        out
+        limbs
     }
-}
 
-#[cfg(target_arch = "x86_64")]
-fn reduce_lane(mut l: [u64; 5]) -> [u64; 5] {
-    // Carry-normalize with the 2^260 == 608 top fold; twice is plenty.
-    for _ in 0..2 {
-        l[1] += l[0] >> 52;
-        l[0] &= M52;
-        l[2] += l[1] >> 52;
-        l[1] &= M52;
-        l[3] += l[2] >> 52;
-        l[2] &= M52;
-        l[4] += l[3] >> 52;
-        l[3] &= M52;
-        let top = l[4] >> 52;
-        l[4] &= M52;
-        l[0] += top * 608;
+    /// One element per lane; `fes.len() <= 8`.
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn from_fes(fes: &[Fe]) -> Fe8 {
+        let mut limbs = [[0u64; 8]; 5];
+        for (lane, fe) in fes.iter().enumerate() {
+            let l = limbs51(fe);
+            for i in 0..5 {
+                limbs[i][lane] = l[i];
+            }
+        }
+        Fe8::from_limbs(&limbs)
     }
-    // Fold bits >= 255 back via 2^255 == 19 (bit 255 sits at limb4 bit 47).
-    for _ in 0..2 {
-        let hi = l[4] >> 47;
-        l[4] &= (1u64 << 47) - 1;
-        l[0] += 19 * hi;
-        l[1] += l[0] >> 52;
-        l[0] &= M52;
-        l[2] += l[1] >> 52;
-        l[1] &= M52;
-        l[3] += l[2] >> 52;
-        l[2] &= M52;
-        l[4] += l[3] >> 52;
-        l[3] &= M52;
+
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn to_fes(&self) -> [Fe; 8] {
+        let limbs = self.to_limbs();
+        core::array::from_fn(|lane| {
+            Fe([0, 1, 2, 3, 4].map(|i| limbs[i][lane]))
+        })
     }
-    // Now value < 2^255. Conditionally subtract p: add 19; if it overflows bit
-    // 255 the value was >= p, so keep the reduced (masked) result.
-    let mut t = [0u64; 5];
-    t[0] = l[0] + 19;
-    t[1] = l[1] + (t[0] >> 52);
-    t[0] &= M52;
-    t[2] = l[2] + (t[1] >> 52);
-    t[1] &= M52;
-    t[3] = l[3] + (t[2] >> 52);
-    t[2] &= M52;
-    t[4] = l[4] + (t[3] >> 52);
-    t[3] &= M52;
-    if (t[4] >> 47) & 1 == 1 {
-        t[4] &= (1u64 << 47) - 1;
-        t
-    } else {
+
+    #[cfg(test)]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn from_bytes8(inputs: &[[u8; 32]; 8]) -> Fe8 {
+        Fe8::from_fes(&inputs.map(|b| Fe::from_bytes(&b)))
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn to_bytes8(&self) -> [[u8; 32]; 8] {
+        self.to_fes().map(|fe| fe.to_bytes())
+    }
+
+    /// Fully reduce each lane mod p into canonical 51-bit limbs (< 2^51).
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    unsafe fn canonical_limbs(&self) -> [__m512i; 5] {
+        let mask = _mm512_set1_epi64(M51 as i64);
+        let c19 = _mm512_set1_epi64(19);
+        let mut l = self.l;
+
+        // The value is below 2p. q = (value + 19) >> 255 says whether
+        // it is at least p ...
+        let mut q = _mm512_srli_epi64(_mm512_add_epi64(l[0], c19), 51);
+        for i in 1..5 {
+            q = _mm512_srli_epi64(_mm512_add_epi64(l[i], q), 51);
+        }
+        // ... and if so, adding 19 and dropping bit 255 subtracts p.
+        let q_mask = _mm512_test_epi64_mask(q, q);
+        l[0] = _mm512_mask_add_epi64(l[0], q_mask, l[0], c19);
+        for i in 0..4 {
+            l[i + 1] =
+                _mm512_add_epi64(l[i + 1], _mm512_srli_epi64(l[i], 51));
+            l[i] = _mm512_and_si512(l[i], mask);
+        }
+        l[4] = _mm512_and_si512(l[4], mask);
         l
     }
-}
 
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn serialize_lane(l: [u64; 5]) -> [u8; 32] {
-    // 260 bits of limbs, 256-bit output: two u128 words, no carry loop.
-    let w0 = (l[0] as u128)
-        | ((l[1] as u128) << 52)
-        | ((l[2] as u128) << 104);
-    let w1 = ((l[2] >> 24) as u128)
-        | ((l[3] as u128) << 28)
-        | ((l[4] as u128) << 80);
-    let mut s = [0u8; 32];
-    s[0..8].copy_from_slice(&(w0 as u64).to_le_bytes());
-    s[8..16].copy_from_slice(&((w0 >> 64) as u64).to_le_bytes());
-    s[16..24].copy_from_slice(&(w1 as u64).to_le_bytes());
-    s[24..32].copy_from_slice(&((w1 >> 64) as u64).to_le_bytes());
-    s
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn pack_canonical_words(l: [__m512i; 5], out: &mut [[u64; 8]; 4]) {
+        // 5·51 = 255 bits of limbs into 4 words.
+        let words = [
+            _mm512_or_si512(l[0], _mm512_slli_epi64(l[1], 51)),
+            _mm512_or_si512(
+                _mm512_srli_epi64(l[1], 13),
+                _mm512_slli_epi64(l[2], 38),
+            ),
+            _mm512_or_si512(
+                _mm512_srli_epi64(l[2], 26),
+                _mm512_slli_epi64(l[3], 25),
+            ),
+            _mm512_or_si512(
+                _mm512_srli_epi64(l[3], 39),
+                _mm512_slli_epi64(l[4], 12),
+            ),
+        ];
+        for i in 0..4 {
+            _mm512_storeu_si512(
+                out[i].as_mut_ptr() as *mut __m512i,
+                words[i],
+            );
+        }
+    }
+
+    /// Fully reduce each lane mod p and pack it into four little-endian
+    /// 64-bit words: the vector form of `Fe::to_bytes`.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    pub unsafe fn canonical_words(&self, out: &mut [[u64; 8]; 4]) {
+        let l = self.canonical_limbs();
+        Self::pack_canonical_words(l, out);
+    }
+
+    /// Only the low canonical 64-bit word (bytes 0..8 of compressed y),
+    /// skipping carries above limb 1.
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    unsafe fn canonical_word0(&self) -> __m512i {
+        let mask = _mm512_set1_epi64(M51 as i64);
+        let c19 = _mm512_set1_epi64(19);
+        let l = self.l;
+        let mut q = _mm512_srli_epi64(_mm512_add_epi64(l[0], c19), 51);
+        for i in 1..5 {
+            q = _mm512_srli_epi64(_mm512_add_epi64(l[i], q), 51);
+        }
+        let q_mask = _mm512_test_epi64_mask(q, q);
+        let l0 = _mm512_mask_add_epi64(l[0], q_mask, l[0], c19);
+        let l1 = _mm512_add_epi64(l[1], _mm512_srli_epi64(l0, 51));
+        _mm512_or_si512(
+            _mm512_and_si512(l0, mask),
+            _mm512_slli_epi64(l1, 51),
+        )
+    }
 }
 
 // ─── arithmetic ──────────────────────────────────────────────────────────────
 
+/// One parallel carry pass: limbs below 2^63 in, below 2^51 + 2^17 out.
+/// Each limb keeps its low 51 bits and takes the overflow of the limb
+/// below; the top limb's overflow wraps to the bottom times 19.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512dq")]
+#[target_feature(enable = "avx512f")]
 #[inline]
-unsafe fn normalize(mut c: [__m512i; 5]) -> [__m512i; 5] {
-    let mask = _mm512_set1_epi64(M52 as i64);
-    let mask47 = _mm512_set1_epi64(((1u64 << 47) - 1) as i64);
-    let c19 = _mm512_set1_epi64(19);
+unsafe fn mul19_alu(w: __m512i) -> __m512i {
+    _mm512_add_epi64(
+        _mm512_add_epi64(
+            _mm512_slli_epi64(w, 4),
+            _mm512_slli_epi64(w, 1),
+        ),
+        w,
+    )
+}
 
-    // Pass 1.
-    c[1] = _mm512_add_epi64(c[1], _mm512_srli_epi64(c[0], 52));
-    c[0] = _mm512_and_si512(c[0], mask);
-    c[2] = _mm512_add_epi64(c[2], _mm512_srli_epi64(c[1], 52));
-    c[1] = _mm512_and_si512(c[1], mask);
-    c[3] = _mm512_add_epi64(c[3], _mm512_srli_epi64(c[2], 52));
-    c[2] = _mm512_and_si512(c[2], mask);
-    c[4] = _mm512_add_epi64(c[4], _mm512_srli_epi64(c[3], 52));
-    c[3] = _mm512_and_si512(c[3], mask);
-    // Fold everything at/above bit 255 (limb4 bit 47) via 2^255 == 19.
-    let top = _mm512_srli_epi64(c[4], 47);
-    c[4] = _mm512_and_si512(c[4], mask47);
-    c[0] = _mm512_add_epi64(c[0], _mm512_mullo_epi64(top, c19));
-
-    // Pass 2: full ripple, mask every limb. limb4 has 5 bits of headroom so it
-    // cannot overflow again.
-    c[1] = _mm512_add_epi64(c[1], _mm512_srli_epi64(c[0], 52));
-    c[0] = _mm512_and_si512(c[0], mask);
-    c[2] = _mm512_add_epi64(c[2], _mm512_srli_epi64(c[1], 52));
-    c[1] = _mm512_and_si512(c[1], mask);
-    c[3] = _mm512_add_epi64(c[3], _mm512_srli_epi64(c[2], 52));
-    c[2] = _mm512_and_si512(c[2], mask);
-    c[4] = _mm512_add_epi64(c[4], _mm512_srli_epi64(c[3], 52));
-    c[3] = _mm512_and_si512(c[3], mask);
-    c
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512ifma")]
+#[inline]
+unsafe fn carry(z: [__m512i; 5]) -> Fe8 {
+    let mask = _mm512_set1_epi64(M51 as i64);
+    let low = |i: usize| _mm512_and_si512(z[i], mask);
+    let over = |i: usize| _mm512_srli_epi64(z[i], 51);
+    Fe8 {
+        l: [
+            _mm512_add_epi64(low(0), mul19_alu(over(4))),
+            _mm512_add_epi64(low(1), over(0)),
+            _mm512_add_epi64(low(2), over(1)),
+            _mm512_add_epi64(low(3), over(2)),
+            _mm512_add_epi64(low(4), over(3)),
+        ],
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 impl Fe8 {
-    #[target_feature(enable = "avx512f,avx512dq")]
+    #[target_feature(enable = "avx512f,avx512ifma,avx512dq")]
     #[inline]
     pub unsafe fn add(&self, o: &Fe8) -> Fe8 {
-        let c = [
-            _mm512_add_epi64(self.l[0], o.l[0]),
-            _mm512_add_epi64(self.l[1], o.l[1]),
-            _mm512_add_epi64(self.l[2], o.l[2]),
-            _mm512_add_epi64(self.l[3], o.l[3]),
-            _mm512_add_epi64(self.l[4], o.l[4]),
-        ];
-        Fe8 { l: normalize(c) }
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq")]
-    #[inline]
-    pub unsafe fn sub(&self, o: &Fe8) -> Fe8 {
-        // Add 2*p (limbwise) before subtracting so no lane underflows.
-        let two_p = [
-            _mm512_set1_epi64(((1u64 << 53) - 38) as i64),
-            _mm512_set1_epi64(((1u64 << 53) - 2) as i64),
-            _mm512_set1_epi64(((1u64 << 53) - 2) as i64),
-            _mm512_set1_epi64(((1u64 << 53) - 2) as i64),
-            _mm512_set1_epi64(((1u64 << 48) - 2) as i64),
-        ];
-        let c = [
-            _mm512_sub_epi64(
-                _mm512_add_epi64(self.l[0], two_p[0]),
-                o.l[0],
-            ),
-            _mm512_sub_epi64(
-                _mm512_add_epi64(self.l[1], two_p[1]),
-                o.l[1],
-            ),
-            _mm512_sub_epi64(
-                _mm512_add_epi64(self.l[2], two_p[2]),
-                o.l[2],
-            ),
-            _mm512_sub_epi64(
-                _mm512_add_epi64(self.l[3], two_p[3]),
-                o.l[3],
-            ),
-            _mm512_sub_epi64(
-                _mm512_add_epi64(self.l[4], two_p[4]),
-                o.l[4],
-            ),
-        ];
-        Fe8 { l: normalize(c) }
+        carry(
+            [0, 1, 2, 3, 4]
+                .map(|i| _mm512_add_epi64(self.l[i], o.l[i])),
+        )
     }
 
     #[target_feature(enable = "avx512f,avx512ifma,avx512dq")]
     #[inline]
+    pub unsafe fn sub(&self, o: &Fe8) -> Fe8 {
+        // Add 4p (limbwise) before subtracting so no lane underflows.
+        let four_p = |i: usize| {
+            let limb = if i == 0 { M51 - 18 } else { M51 };
+            _mm512_set1_epi64((4 * limb) as i64)
+        };
+        carry([0, 1, 2, 3, 4].map(|i| {
+            _mm512_sub_epi64(
+                _mm512_add_epi64(self.l[i], four_p(i)),
+                o.l[i],
+            )
+        }))
+    }
+
+    /// Schoolbook product, column-by-column to keep peak ZMM usage low.
+    /// IFMA returns each 104-bit `a[i]·b[j]` as its low 52 bits and its
+    /// high 52 bits. With 51-bit limbs the low half has weight 2^(51(i+j))
+    /// and the high half 2^52 = 2·2^51 times that: it belongs one column
+    /// up, doubled. Columns 5 and above wrap around times 19 (2^255 = 19 mod p).
+    #[target_feature(enable = "avx512f,avx512ifma,avx512dq")]
+    #[inline]
     pub unsafe fn mul(&self, o: &Fe8) -> Fe8 {
-        let a = &self.l;
-        let b = &o.l;
+        let (a, b) = (&self.l, &o.l);
         let zero = _mm512_setzero_si512();
-        // Full product accumulators c[0..9], each split low/high by IFMA.
-        let mut c = [zero; 10];
+        let double = |x: __m512i| _mm512_add_epi64(x, x);
+        let mul19 = |w: __m512i| mul19_alu(w);
+
+        // Column 0: lo(i+j=0), wrap_lo(i+j=5), wrap_hi(i+j=4)
+        let mut wlo = _mm512_madd52lo_epu64(zero, a[1], b[4]);
+        wlo = _mm512_madd52lo_epu64(wlo, a[2], b[3]);
+        wlo = _mm512_madd52lo_epu64(wlo, a[3], b[2]);
+        wlo = _mm512_madd52lo_epu64(wlo, a[4], b[1]);
+        let mut whi = _mm512_madd52hi_epu64(zero, a[0], b[4]);
+        whi = _mm512_madd52hi_epu64(whi, a[1], b[3]);
+        whi = _mm512_madd52hi_epu64(whi, a[2], b[2]);
+        whi = _mm512_madd52hi_epu64(whi, a[3], b[1]);
+        whi = _mm512_madd52hi_epu64(whi, a[4], b[0]);
+        let mut z0 = mul19(_mm512_add_epi64(wlo, double(whi)));
+        z0 = _mm512_madd52lo_epu64(z0, a[0], b[0]);
+
+        // Column 1: lo(i+j=1), hi(i+j=0), wrap_lo(i+j=6), wrap_hi(i+j=5)
+        wlo = _mm512_madd52lo_epu64(zero, a[2], b[4]);
+        wlo = _mm512_madd52lo_epu64(wlo, a[3], b[3]);
+        wlo = _mm512_madd52lo_epu64(wlo, a[4], b[2]);
+        whi = _mm512_madd52hi_epu64(zero, a[1], b[4]);
+        whi = _mm512_madd52hi_epu64(whi, a[2], b[3]);
+        whi = _mm512_madd52hi_epu64(whi, a[3], b[2]);
+        whi = _mm512_madd52hi_epu64(whi, a[4], b[1]);
+        let mut z1 = mul19(_mm512_add_epi64(wlo, double(whi)));
+        z1 = _mm512_madd52lo_epu64(z1, a[0], b[1]);
+        z1 = _mm512_madd52lo_epu64(z1, a[1], b[0]);
+        let hi1 = _mm512_madd52hi_epu64(zero, a[0], b[0]);
+        z1 = _mm512_add_epi64(z1, double(hi1));
+
+        // Column 2: lo(i+j=2), hi(i+j=1), wrap_lo(i+j=7), wrap_hi(i+j=6)
+        wlo = _mm512_madd52lo_epu64(zero, a[3], b[4]);
+        wlo = _mm512_madd52lo_epu64(wlo, a[4], b[3]);
+        whi = _mm512_madd52hi_epu64(zero, a[2], b[4]);
+        whi = _mm512_madd52hi_epu64(whi, a[3], b[3]);
+        whi = _mm512_madd52hi_epu64(whi, a[4], b[2]);
+        let mut z2 = mul19(_mm512_add_epi64(wlo, double(whi)));
+        z2 = _mm512_madd52lo_epu64(z2, a[0], b[2]);
+        z2 = _mm512_madd52lo_epu64(z2, a[1], b[1]);
+        z2 = _mm512_madd52lo_epu64(z2, a[2], b[0]);
+        let mut hi2 = _mm512_madd52hi_epu64(zero, a[0], b[1]);
+        hi2 = _mm512_madd52hi_epu64(hi2, a[1], b[0]);
+        z2 = _mm512_add_epi64(z2, double(hi2));
+
+        // Column 3: lo(i+j=3), hi(i+j=2), wrap_lo(i+j=8), wrap_hi(i+j=7)
+        wlo = _mm512_madd52lo_epu64(zero, a[4], b[4]);
+        whi = _mm512_madd52hi_epu64(zero, a[3], b[4]);
+        whi = _mm512_madd52hi_epu64(whi, a[4], b[3]);
+        let mut z3 = mul19(_mm512_add_epi64(wlo, double(whi)));
+        z3 = _mm512_madd52lo_epu64(z3, a[0], b[3]);
+        z3 = _mm512_madd52lo_epu64(z3, a[1], b[2]);
+        z3 = _mm512_madd52lo_epu64(z3, a[2], b[1]);
+        z3 = _mm512_madd52lo_epu64(z3, a[3], b[0]);
+        let mut hi3 = _mm512_madd52hi_epu64(zero, a[0], b[2]);
+        hi3 = _mm512_madd52hi_epu64(hi3, a[1], b[1]);
+        hi3 = _mm512_madd52hi_epu64(hi3, a[2], b[0]);
+        z3 = _mm512_add_epi64(z3, double(hi3));
+
+        // Column 4: lo(i+j=4), hi(i+j=3), wrap_hi(i+j=8)
+        whi = _mm512_madd52hi_epu64(zero, a[4], b[4]);
+        let mut z4 = mul19(double(whi));
+        z4 = _mm512_madd52lo_epu64(z4, a[0], b[4]);
+        z4 = _mm512_madd52lo_epu64(z4, a[1], b[3]);
+        z4 = _mm512_madd52lo_epu64(z4, a[2], b[2]);
+        z4 = _mm512_madd52lo_epu64(z4, a[3], b[1]);
+        z4 = _mm512_madd52lo_epu64(z4, a[4], b[0]);
+        let mut hi4 = _mm512_madd52hi_epu64(zero, a[0], b[3]);
+        hi4 = _mm512_madd52hi_epu64(hi4, a[1], b[2]);
+        hi4 = _mm512_madd52hi_epu64(hi4, a[2], b[1]);
+        hi4 = _mm512_madd52hi_epu64(hi4, a[3], b[0]);
+        z4 = _mm512_add_epi64(z4, double(hi4));
+
+        carry([z0, z1, z2, z3, z4])
+    }
+
+    /// Fused `(u + w, u - w)` where `u = m1 - m2` and `w = x_yy - m3`,
+    /// saving two full carry passes over doing `sub`, `sub`, `add`, `sub`.
+    #[target_feature(enable = "avx512f,avx512ifma,avx512dq")]
+    #[inline]
+    pub unsafe fn plus_minus(
+        m1: &Fe8,
+        m2: &Fe8,
+        x_yy: &Fe8,
+        m3: &Fe8,
+    ) -> (Fe8, Fe8) {
+        let two_p = |i: usize| {
+            let limb = if i == 0 { M51 - 18 } else { M51 };
+            _mm512_set1_epi64((2 * limb) as i64)
+        };
+        let four_p = |i: usize| {
+            let limb = if i == 0 { M51 - 18 } else { M51 };
+            _mm512_set1_epi64((4 * limb) as i64)
+        };
+        let mut p = [_mm512_setzero_si512(); 5];
+        let mut m = [_mm512_setzero_si512(); 5];
         for i in 0..5 {
-            for j in 0..5 {
-                c[i + j] = _mm512_madd52lo_epu64(c[i + j], a[i], b[j]);
-                c[i + j + 1] =
-                    _mm512_madd52hi_epu64(c[i + j + 1], a[i], b[j]);
-            }
+            let tp = two_p(i);
+            let u = _mm512_sub_epi64(_mm512_add_epi64(m1.l[i], tp), m2.l[i]);
+            let w = _mm512_sub_epi64(_mm512_add_epi64(x_yy.l[i], tp), m3.l[i]);
+            p[i] = _mm512_add_epi64(u, w);
+            m[i] = _mm512_sub_epi64(_mm512_add_epi64(u, four_p(i)), w);
         }
-        Self::reduce_product(c)
+        (carry(p), carry(m))
     }
 
     #[target_feature(enable = "avx512f,avx512ifma,avx512dq")]
     #[inline]
     pub unsafe fn square(&self) -> Fe8 {
         self.mul(self)
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq")]
-    #[inline]
-    unsafe fn reduce_product(mut c: [__m512i; 10]) -> Fe8 {
-        let mask = _mm512_set1_epi64(M52 as i64);
-        // Carry-propagate the 10 accumulators so each < 2^52 (c[9] a bit more).
-        for m in 0..9 {
-            c[m + 1] =
-                _mm512_add_epi64(c[m + 1], _mm512_srli_epi64(c[m], 52));
-            c[m] = _mm512_and_si512(c[m], mask);
-        }
-        let extra = _mm512_srli_epi64(c[9], 52);
-        c[9] = _mm512_and_si512(c[9], mask);
-
-        // Fold high half: r[k] = c[k] + 608*c[k+5]; the position-10 overflow
-        // (extra) folds into r[0] via 2^520 == 19^2 * 2^10 == 369664.
-        let c608 = _mm512_set1_epi64(608);
-        let c369664 = _mm512_set1_epi64(369664);
-        let mut r = [
-            _mm512_add_epi64(c[0], _mm512_mullo_epi64(c[5], c608)),
-            _mm512_add_epi64(c[1], _mm512_mullo_epi64(c[6], c608)),
-            _mm512_add_epi64(c[2], _mm512_mullo_epi64(c[7], c608)),
-            _mm512_add_epi64(c[3], _mm512_mullo_epi64(c[8], c608)),
-            _mm512_add_epi64(c[4], _mm512_mullo_epi64(c[9], c608)),
-        ];
-        r[0] =
-            _mm512_add_epi64(r[0], _mm512_mullo_epi64(extra, c369664));
-        Fe8 { l: normalize(r) }
     }
 }
 
@@ -324,7 +396,6 @@ impl Fe8 {
         }
     }
 
-    #[cfg(test)]
     #[target_feature(enable = "avx512f")]
     #[inline]
     pub unsafe fn splat_limbs(l: &[u64; 5]) -> Fe8 {
@@ -375,31 +446,235 @@ impl Fe8 {
     }
 }
 
+// ─── lanes for the curve walk ────────────────────────────────────────────────
+
 #[cfg(target_arch = "x86_64")]
-pub fn bytes_to_limbs52(b: &[u8; 32]) -> [u64; 5] {
-    let load8 = |i: usize| -> u64 {
-        u64::from_le_bytes([
-            b[i],
-            b[i + 1],
-            b[i + 2],
-            b[i + 3],
-            b[i + 4],
-            b[i + 5],
-            b[i + 6],
-            b[i + 7],
-        ])
-    };
-    [
-        load8(0) & M52_CONST,
-        (load8(6) >> 4) & M52_CONST,
-        load8(13) & M52_CONST,
-        (load8(19) >> 4) & M52_CONST,
-        (load8(24) >> 16) & ((1u64 << 47) - 1),
-    ]
+impl crate::fast::walk::Lanes for Fe8 {
+    const N: usize = 8;
+    const NAME: &'static str = "avx512-ifma (8-lane)";
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn pack(fes: &[Fe]) -> Self {
+        Fe8::from_fes(fes)
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn unpack(&self, out: &mut [Fe]) {
+        out.copy_from_slice(&self.to_fes());
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma,avx512dq")]
+    #[inline]
+    unsafe fn mul(&self, o: &Self) -> Self {
+        Fe8::mul(self, o)
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma,avx512dq")]
+    #[inline]
+    unsafe fn add(&self, o: &Self) -> Self {
+        Fe8::add(self, o)
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma,avx512dq")]
+    #[inline]
+    unsafe fn sub(&self, o: &Self) -> Self {
+        Fe8::sub(self, o)
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq")]
+    #[inline]
+    unsafe fn words(&self, out: &mut [[u64; 8]; 4]) {
+        self.canonical_words(out)
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn splat(fe: &Fe) -> Self {
+        Fe8::splat_limbs(&limbs51(fe))
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma,avx512dq")]
+    #[inline]
+    unsafe fn plus_minus(
+        m1: &Self,
+        m2: &Self,
+        x_yy: &Self,
+        m3: &Self,
+    ) -> (Self, Self) {
+        Fe8::plus_minus(m1, m2, x_yy, m3)
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw")]
+    #[inline]
+    unsafe fn sieve_push(
+        &self,
+        sieve: &crate::fast::check_match::Sieve,
+        base_offset: i64,
+        sign: i64,
+        hits: &mut Vec<crate::fast::walk::Hit>,
+    ) {
+        // Fast path 1: literal prefix-only sieve with up to 16 head ranges.
+        if !sieve.pass_all
+            && sieve.tail.is_none()
+            && sieve.class_prefixes.is_empty()
+            && sieve.class_tail.is_none()
+            && sieve.heads.len() <= 16
+        {
+            let w0 = self.canonical_word0();
+            const HI_BSWAP: i64 = 0x0809_0a0b_0c0d_0e0f;
+            const LO_BSWAP: i64 = 0x0001_0203_0405_0607;
+            let bswap = _mm512_set_epi64(
+                HI_BSWAP, LO_BSWAP, HI_BSWAP, LO_BSWAP,
+                HI_BSWAP, LO_BSWAP, HI_BSWAP, LO_BSWAP,
+            );
+            let head = _mm512_shuffle_epi8(w0, bswap);
+            let mut hit_mask: u8 = 0;
+            for &(lo, hi) in &sieve.heads {
+                let diff = _mm512_sub_epi64(head, _mm512_set1_epi64(lo as i64));
+                hit_mask |= _mm512_cmple_epu64_mask(
+                    diff,
+                    _mm512_set1_epi64((hi - lo) as i64),
+                );
+            }
+            if hit_mask != 0 {
+                push_prefix_hits(self, hit_mask, base_offset, sign, hits);
+            }
+            return;
+        }
+
+        // Fast path 2: literal suffix-only sieve — vectorize the 128-bit low_bits check.
+        if !sieve.pass_all
+            && sieve.heads.is_empty()
+            && sieve.class_prefixes.is_empty()
+            && sieve.class_tail.is_none()
+        {
+            if let Some(tail) = &sieve.tail {
+                let l = self.canonical_limbs();
+                let tb = _mm512_srli_epi64(l[4], 44);
+                let bit_idx = _mm512_and_si512(tb, _mm512_set1_epi64(63));
+                let is_hi = _mm512_cmpge_epu64_mask(tb, _mm512_set1_epi64(64));
+                let half = _mm512_mask_blend_epi64(
+                    is_hi,
+                    _mm512_set1_epi64(tail.low_bits as u64 as i64),
+                    _mm512_set1_epi64((tail.low_bits >> 64) as u64 as i64),
+                );
+                let shifted = _mm512_srlv_epi64(half, bit_idx);
+                let cand_mask =
+                    _mm512_test_epi64_mask(shifted, _mm512_set1_epi64(1));
+                if cand_mask != 0 {
+                    push_suffix_hits(&l, cand_mask, sieve, base_offset, sign, hits);
+                }
+                return;
+            }
+        }
+
+        // Fast path 3: class-prefix-only sieve — only unpack word0 (head).
+        if !sieve.pass_all
+            && sieve.heads.is_empty()
+            && sieve.tail.is_none()
+            && sieve.class_tail.is_none()
+            && !sieve.class_prefixes.is_empty()
+        {
+            let w0 = self.canonical_word0();
+            const HI_BSWAP: i64 = 0x0809_0a0b_0c0d_0e0f;
+            const LO_BSWAP: i64 = 0x0001_0203_0405_0607;
+            let bswap = _mm512_set_epi64(
+                HI_BSWAP, LO_BSWAP, HI_BSWAP, LO_BSWAP,
+                HI_BSWAP, LO_BSWAP, HI_BSWAP, LO_BSWAP,
+            );
+            let head_v = _mm512_shuffle_epi8(w0, bswap);
+            let mut heads = [0u64; 8];
+            _mm512_storeu_si512(heads.as_mut_ptr() as *mut __m512i, head_v);
+            let mut hit_mask: u8 = 0;
+            for (lane, &h) in heads.iter().enumerate() {
+                for cp in &sieve.class_prefixes {
+                    if cp.pass_head(h) {
+                        hit_mask |= 1u8 << lane;
+                        break;
+                    }
+                }
+            }
+            if hit_mask != 0 {
+                push_prefix_hits(self, hit_mask, base_offset, sign, hits);
+            }
+            return;
+        }
+
+        push_general_hits(self, sieve, base_offset, sign, hits);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
-pub const M52_CONST: u64 = (1u64 << 52) - 1;
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512dq")]
+unsafe fn push_prefix_hits(
+    fe: &Fe8,
+    mut hit_mask: u8,
+    base_offset: i64,
+    sign: i64,
+    hits: &mut Vec<crate::fast::walk::Hit>,
+) {
+    let mut words = [[0u64; 8]; 4];
+    fe.canonical_words(&mut words);
+    while hit_mask != 0 {
+        let lane = hit_mask.trailing_zeros() as usize;
+        hit_mask &= hit_mask - 1;
+        hits.push(crate::fast::walk::Hit {
+            offset: sign * (base_offset + lane as i64),
+            y: [0, 1, 2, 3].map(|w| words[w][lane]),
+        });
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[target_feature(enable = "avx512f")]
+unsafe fn push_suffix_hits(
+    l: &[__m512i; 5],
+    mut cand_mask: u8,
+    sieve: &crate::fast::check_match::Sieve,
+    base_offset: i64,
+    sign: i64,
+    hits: &mut Vec<crate::fast::walk::Hit>,
+) {
+    let mut words = [[0u64; 8]; 4];
+    Fe8::pack_canonical_words(*l, &mut words);
+    while cand_mask != 0 {
+        let lane = cand_mask.trailing_zeros() as usize;
+        cand_mask &= cand_mask - 1;
+        if sieve.tail_residue_matches(&words, lane) {
+            hits.push(crate::fast::walk::Hit {
+                offset: sign * (base_offset + lane as i64),
+                y: [0, 1, 2, 3].map(|w| words[w][lane]),
+            });
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512dq")]
+unsafe fn push_general_hits(
+    fe: &Fe8,
+    sieve: &crate::fast::check_match::Sieve,
+    base_offset: i64,
+    sign: i64,
+    hits: &mut Vec<crate::fast::walk::Hit>,
+) {
+    let mut words = [[0u64; 8]; 4];
+    fe.canonical_words(&mut words);
+    for lane in 0..8 {
+        if sieve.pass(&words, lane) {
+            hits.push(crate::fast::walk::Hit {
+                offset: sign * (base_offset + lane as i64),
+                y: [0, 1, 2, 3].map(|w| words[w][lane]),
+            });
+        }
+    }
+}
 
 // ─── 8-lane Edwards points ───────────────────────────────────────────────────
 
@@ -518,7 +793,7 @@ pub fn build_simd_table() -> [u64; SIMD_TABLE_LEN] {
             for f in
                 [niels.y_plus_x, niels.y_minus_x, niels.z, niels.t2d]
             {
-                let limbs = bytes_to_limbs52(&f.to_bytes());
+                let limbs = limbs51(&f);
                 table[off..off + 5].copy_from_slice(&limbs);
                 off += 5;
             }
@@ -767,6 +1042,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn canonical_words_match_to_bytes() {
+        if !available() {
+            return;
+        }
+        let check = |fe: Fe8| unsafe {
+            let mut words = [[0u64; 8]; 4];
+            fe.canonical_words(&mut words);
+            for (lane, bytes) in fe.to_bytes8().iter().enumerate() {
+                for i in 0..4 {
+                    assert_eq!(
+                        words[i][lane].to_le_bytes(),
+                        bytes[8 * i..8 * i + 8],
+                        "lane {lane} word {i}"
+                    );
+                }
+            }
+        };
+        let mut st = 0x2468_ace0_1357_9bdfu64;
+        for _ in 0..2000 {
+            let (a, b) = (fill8(&mut st), fill8(&mut st));
+            unsafe {
+                let (a, b) =
+                    (Fe8::from_bytes8(&a), Fe8::from_bytes8(&b));
+                check(a);
+                check(a.mul(&b));
+                check(a.sub(&b));
+                check(a.add(&b));
+            }
+        }
+        // Around the modulus: p - 1, p, p + 1, 2^255 - 1 and friends,
+        // as loose limbs that are not yet reduced.
+        const M: u64 = (1 << 51) - 1;
+        let edge = [
+            [0, 0, 0, 0, 0],
+            [M - 19, M, M, M, M],
+            [M - 18, M, M, M, M],
+            [M - 17, M, M, M, M],
+            [M, M, M, M, M],
+            [M + 1, M, M, M, M],
+            [M - 18, M + 1, M, M, M],
+            [M + (1 << 17), M + 5, M + 5, M + 5, M + 5],
+        ];
+        let mut limbs = [[0u64; 8]; 5];
+        for (lane, l) in edge.iter().enumerate() {
+            for i in 0..5 {
+                limbs[i][lane] = l[i];
+            }
+        }
+        check(unsafe { Fe8::from_limbs(&limbs) });
+    }
+
     fn check_binop(
         scalar: impl Fn(&Fe, &Fe) -> Fe,
         simd: unsafe fn(&Fe8, &Fe8) -> Fe8,
@@ -908,9 +1235,7 @@ mod tests {
         }
         let d2 = edwards_d2();
         let n = crate::fast::BASE.as_niels(&d2); // 1*B in Niels form
-        let to8 = |f: &Fe| unsafe {
-            Fe8::splat_limbs(&bytes_to_limbs52(&f.to_bytes()))
-        };
+        let to8 = |f: &Fe| unsafe { Fe8::splat_limbs(&limbs51(f)) };
         let n8 = Niels8 {
             y_plus_x: to8(&n.y_plus_x),
             y_minus_x: to8(&n.y_minus_x),
@@ -933,9 +1258,7 @@ mod tests {
         }
         // Broadcast the scalar BASE point into all 8 lanes, compress.
         let b = crate::fast::BASE;
-        let to8 = |f: &Fe| unsafe {
-            Fe8::splat_limbs(&bytes_to_limbs52(&f.to_bytes()))
-        };
+        let to8 = |f: &Fe| unsafe { Fe8::splat_limbs(&limbs51(f)) };
         let p = Point8 {
             x: to8(&b.x),
             y: to8(&b.y),

@@ -4,7 +4,6 @@ pub struct Fe(pub [u64; 5]);
 const MASK51: u64 = (1u64 << 51) - 1;
 
 impl Fe {
-    #[cfg(any(test, not(target_arch = "aarch64")))]
     pub const ZERO: Fe = Fe([0, 0, 0, 0, 0]);
     pub const ONE: Fe = Fe([1, 0, 0, 0, 0]);
 
@@ -28,7 +27,7 @@ impl Fe {
         Fe(l)
     }
 
-    #[cfg(all(test, target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     pub fn from_bytes(b: &[u8; 32]) -> Fe {
         let load8 = |i: usize| -> u64 {
             u64::from_le_bytes([
@@ -268,13 +267,19 @@ impl Fe {
     }
 }
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
 pub fn batch_invert(zs: &mut [Fe]) {
     let n = zs.len();
     if n == 0 {
         return;
     }
-    let mut scratch = vec![Fe::ONE; n];
+    let mut stack = [Fe::ONE; 32];
+    let mut heap;
+    let scratch: &mut [Fe] = if n <= stack.len() {
+        &mut stack[..n]
+    } else {
+        heap = vec![Fe::ONE; n];
+        &mut heap[..n]
+    };
     let mut acc = Fe::ONE;
     for i in 0..n {
         scratch[i] = acc;
